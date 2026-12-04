@@ -4,6 +4,15 @@ Cisco SCCFM Collection Release Notes
 
 .. contents:: Topics
 
+v0.45.0
+========
+
+Minor Changes
+-------------
+
+- Added support for the Scale application environment in API client and Ansible module
+  configuration.
+
 v0.44.2
 ========
 

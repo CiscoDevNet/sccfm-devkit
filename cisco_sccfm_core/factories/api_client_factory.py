@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
+
 from scc_firewall_manager_sdk import ApiClient, Configuration
 
 from cisco_sccfm_core.types import ConfigLike
