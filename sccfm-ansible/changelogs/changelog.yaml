@@ -2,6 +2,13 @@
 ancestor: null
 # sccfm-release-retarget-seed: 0.39.0
 releases:
+  0.45.0:
+    changes:
+      minor_changes:
+        - Added support for the Scale application environment in API client and Ansible
+          module configuration.
+    fragments: []
+    release_date: '2026-12-04'
   0.44.2:
     changes:
       bugfixes:

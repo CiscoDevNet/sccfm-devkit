@@ -8,7 +8,7 @@ from collections.abc import Sequence
 
 from scc_firewall_manager_sdk import EntityType
 
-SCCFM_REGIONS = ("int", "us", "eu", "apj", "au", "uae", "in", "ci")
+SCCFM_REGIONS = ("int", "us", "eu", "apj", "au", "uae", "in", "ci", "scale")
 SCCFM_REGION_ALIASES = {"aus": "au"}
 SCCFM_REGION_CHOICES = SCCFM_REGIONS + tuple(SCCFM_REGION_ALIASES)
 
