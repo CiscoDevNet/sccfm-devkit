@@ -8,6 +8,7 @@ from cisco_sccfm_core.types import ConfigLike
 
 _REGION_HOSTS: dict[str, str] = {
     "ci": "https://ci.manage.security.cisco.com/api/rest",
+    "scale": "https://scale.manage.security.cisco.com/api/rest",
 }
 
 _DEFAULT_HOST_TEMPLATE = "https://api.{region}.security.cisco.com/firewall"
