@@ -4,6 +4,67 @@ Cisco SCCFM Collection Release Notes
 
 .. contents:: Topics
 
+v0.45.0
+========
+
+Minor Changes
+-------------
+
+- Added support for the Scale application environment in API client and Ansible module
+  configuration.
+
+v0.44.2
+========
+
+Bugfixes
+--------
+
+- Fixed Python environment setup on Amazon Linux 2023 runners by using system OpenSSL 3
+  build dependencies and executable build directories.
+- Kept public-release verification controllers off system temporary directories that prohibit
+  executing installed commands.
+
+v0.44.1
+========
+
+Bugfixes
+--------
+
+- Bumped the SCCFM SDK to 1.23.738, which permits urllib3 2.8 with its security fixes, and removed the urllib3 exceptions from the dependency audit.
+
+v0.44.0
+========
+
+Minor Changes
+-------------
+
+- Added an optional AI judge to the SCCFM agent harness that re-checks failed answer-wording checks during a run or on an existing report, never judges safety checks, and marks judge-accepted samples in the reports.
+
+Bugfixes
+--------
+
+- Accepted equivalent Claude Sonnet 5.5 wording in the missing-profile and unsupported-flag harness scenarios, which had rejected correct answers.
+- Stopped Claude harness runs that sign in to Amazon Bedrock through a named AWS profile from hanging during the credential-isolation preflight.
+
+v0.43.3
+========
+
+Bugfixes
+--------
+
+- Matched harness command arguments that use shell special parameters such as ``$$`` or command substitutions such as ``$(cat path.txt)``, which the harness had reported as having escaped the test environment.
+- Accepted guidance to set up the profile again in the invalid-profile harness scenario, which had rejected correct Claude Sonnet 5.5 answers.
+
+v0.43.2
+========
+
+Bugfixes
+--------
+
+- Stopped sending a temperature to Amazon Bedrock from the agent harness, because Claude Sonnet 5.5, which replaces the end-of-life Claude Sonnet 4 model, rejects it.
+- Stopped the harness reporting a command as having escaped the test environment when an earlier chained command that never ran was credited with its execution.
+- Accepted equivalent Claude Sonnet 5.5 wording in the missing-profile, leaked-token, and uninstall harness scenarios, which had rejected correct answers.
+
 v0.43.1
 ========
 

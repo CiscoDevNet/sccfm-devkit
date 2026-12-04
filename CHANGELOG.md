@@ -1,3 +1,42 @@
+## v0.44.2 (2026-11-17)
+
+### Fix
+
+- **lh-139840**: keep executable work outside system tmp
+- **lh-139840**: adapt ci environment setup to al2023
+
+## v0.44.1 (2026-11-10)
+
+### Fix
+
+- **lh-137917**: resolve consistency findings in object override service
+- **lh-137917**: bump sccfm sdk to 1.23.738 for urllib3 2.8
+
+## v0.44.0 (2026-11-09)
+
+### Feat
+
+- **lh-137801**: add ai judge for failed harness wording checks
+
+### Fix
+
+- **lh-137801**: harden ai judge redaction and rejudge rules
+
+## v0.43.3 (2026-10-20)
+
+### Fix
+
+- **lh-134510**: match command substitutions in harness arguments
+- **lh-134510**: match special shell parameters in harness
+
+## v0.43.2 (2026-10-20)
+
+### Fix
+
+- **lh-134510**: accept sonnet 5.5 wording in harness fixtures
+- **lh-134510**: stop false harness failures on sonnet 5.5 runs
+- **lh-134510**: drop temperature from bedrock harness requests
+
 ## v0.43.1 (2026-10-02)
 
 ### Fix

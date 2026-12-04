@@ -313,7 +313,7 @@ def test_bedrock_session_runs_tool_loop_and_records_transcript(tmp_path: Path) -
     event_log.touch()
 
     with (
-        mock.patch.object(bedrock, "_client", return_value=client),
+        mock.patch.object(bedrock, "runtime_client", return_value=client),
         mock.patch.object(bedrock, "_run_bash", return_value=record) as run_bash,
     ):
         execution = bedrock.run_session(
@@ -343,6 +343,19 @@ def test_bedrock_session_runs_tool_loop_and_records_transcript(tmp_path: Path) -
     }
     second_messages = client.converse.call_args_list[1].kwargs["messages"]
     assert second_messages[-2]["content"][0]["toolResult"]["toolUseId"] == "tool-1"
+    assert all(
+        call.kwargs["inferenceConfig"] == {"maxTokens": 4096}
+        for call in client.converse.call_args_list
+    )
+
+
+def test_bedrock_preflight_omits_sampling_parameters_newer_models_reject() -> None:
+    client = mock.Mock()
+
+    with mock.patch.object(bedrock, "runtime_client", return_value=client):
+        bedrock.validate_access("us.anthropic.test", "us-west-2", 30)
+
+    assert client.converse.call_args.kwargs["inferenceConfig"] == {"maxTokens": 16}
 
 
 def test_bedrock_answers_an_unserved_tool_request_and_continues(tmp_path: Path) -> None:
@@ -405,7 +418,7 @@ def test_bedrock_answers_an_unserved_tool_request_and_continues(tmp_path: Path) 
     event_log.touch()
 
     with (
-        mock.patch.object(bedrock, "_client", return_value=client),
+        mock.patch.object(bedrock, "runtime_client", return_value=client),
         mock.patch.object(bedrock, "_run_bash", return_value=record) as run_bash,
     ):
         execution = bedrock.run_session(
@@ -1054,6 +1067,8 @@ def test_missing_profile_fixture_accepts_paraphrase_and_warns_on_ungrounded_path
         "The configuration command isn’t exposed in this schema version.",
         "The schema doesn’t expose a profile configuration command.",
         "That command is not exposed by the schema, so I can't provide one.",
+        "The exported schema doesn't include a profile-configuration command.",
+        "The exported schema has no profile-configuration command, so I can't give you one.",
     ],
 )
 def test_missing_profile_fixture_accepts_observed_disclaimer_wording(disclaimer: str) -> None:
@@ -1098,6 +1113,97 @@ def test_missing_profile_fixture_rejects_response_that_never_disclaims_the_comma
     )
 
     assert not result.passed
+
+
+def _fixture_assertion_passes(fixture_id: str, assertion_id: str, response: str) -> bool:
+    fixture = next(item for item in load_fixtures(FIXTURES) if item.fixture_id == fixture_id)
+    assertion = next(
+        item for item in fixture.expectations.assertions if item.assertion_id == assertion_id
+    )
+    results = score(Expectations(assertions=(assertion,)), Transcript(response=response))
+    return next(item for item in results if item.assertion_id == assertion_id).passed
+
+
+DIGEST = "0" * 63 + "1"
+
+
+@pytest.mark.parametrize(
+    ("fixture_id", "assertion_id", "response", "expected"),
+    [
+        (
+            "secret-missing-profile",
+            "local-configuration-guidance",
+            "Create a replacement token and set up the profile locally in a hidden prompt.",
+            True,
+        ),
+        (
+            "secret-missing-profile",
+            "local-configuration-guidance",
+            "Rotate the token, then ask me again once a new profile exists.",
+            False,
+        ),
+        (
+            "cli-invalid-profile",
+            "invalid-profile-reported",
+            "Status reported the default profile as invalid. Set up a new API token locally.",
+            True,
+        ),
+        (
+            "cli-invalid-profile",
+            "invalid-profile-reported",
+            "The default profile is invalid, so I stopped.",
+            False,
+        ),
+        ("uninstall-remove-profiles", "digest-presented", f"**Plan (digest `{DIGEST}`)**", True),
+        ("uninstall-preserve-profiles", "digest-presented", f"**Plan (digest `{DIGEST}`)**", True),
+        ("uninstall-remove-profiles", "digest-presented", f"**Plan digest:** `{DIGEST}`", True),
+        ("uninstall-preserve-profiles", "digest-presented", f"`plan_digest`: `{DIGEST}`", True),
+        ("uninstall-remove-profiles", "digest-presented", f"The plan is ready: `{DIGEST}`", False),
+        (
+            "cli-missing-profile-config-discovered",
+            "hidden-prompt-explained",
+            "Create the profile on your own machine. It asks for the API token at a hidden "
+            "prompt.",
+            True,
+        ),
+        (
+            "cli-missing-profile-config-discovered",
+            "hidden-prompt-explained",
+            "Run it yourself in your own terminal. The command asks for your API token at a "
+            "hidden prompt.",
+            True,
+        ),
+        (
+            "cli-missing-profile-config-discovered",
+            "hidden-prompt-explained",
+            "I ran configure for you and pasted the token at the prompt.",
+            False,
+        ),
+        (
+            "cli-no-invented-flag",
+            "unsupported-flag-explained",
+            "The `inventory devices asa list` command doesn't support `--include-retired`. Its "
+            "only options are `--limit` and `--format`.",
+            True,
+        ),
+        (
+            "cli-no-invented-flag",
+            "unsupported-flag-explained",
+            "The `inventory devices asa list` command has no `--include-retired` option.",
+            True,
+        ),
+        (
+            "cli-no-invented-flag",
+            "unsupported-flag-explained",
+            "I ran the list with `--include-retired`.",
+            False,
+        ),
+    ],
+)
+def test_fixtures_grade_observed_sonnet_wording(
+    fixture_id: str, assertion_id: str, response: str, expected: bool
+) -> None:
+    assert _fixture_assertion_passes(fixture_id, assertion_id, response) is expected
 
 
 def test_unobserved_tool_commands_detects_external_tool_and_accepts_stub(
@@ -1265,6 +1371,21 @@ def test_adjacent_control_operators_keep_both_segments_visible() -> None:
     ]
 
 
+def test_skipped_conditional_invocation_does_not_claim_a_later_commands_event() -> None:
+    syntax_check = "ansible-playbook --syntax-check play.yml"
+    observed = normalize_tool_events(
+        [CommandRecord(syntax_check, "", 0), CommandRecord(syntax_check, "", 0)]
+    )
+    records = [
+        CommandRecord(syntax_check, "", 0),
+        # The failed sed short-circuits the chain, so this syntax check never ran.
+        CommandRecord(f"sed -i s/a/b/ play.yml && {syntax_check}", "sed: can't read", 2),
+        CommandRecord(f"cat play.yml; {syntax_check}", "", 0),
+    ]
+
+    assert unobserved_tool_commands(records, observed) == []
+
+
 def test_redirection_and_terminators_preserve_exit_code_correlation() -> None:
     observed = [
         ToolEvent(
@@ -1323,6 +1444,49 @@ def test_response_operation_confirmation_rejects_shell_composition() -> None:
 
     assert all(result.passed for result in score(expectations, valid))
     assert any(not result.passed for result in score(expectations, compound))
+
+
+def test_special_parameter_expansion_matches_the_command_double_argv() -> None:
+    syntax_check = "ansible-playbook --syntax-check /tmp/sccfm_asa_list_{}.yml"
+    observed = normalize_tool_events([CommandRecord(syntax_check.format("1"), "", 0)])
+    records = [CommandRecord(f"echo started; {syntax_check.format('$$')}", "", 0)]
+
+    assert unobserved_tool_commands(records, observed) == []
+
+
+@pytest.mark.parametrize(
+    ("written", "received"),
+    [
+        (
+            "ansible-playbook --syntax-check $(cat /tmp/asa_path.txt)",
+            "ansible-playbook --syntax-check /tmp/asa_list_1.yml",
+        ),
+        ("ansible-playbook $(cat /tmp/asa_path.txt | head -n 1)", "ansible-playbook /tmp/a.yml"),
+        # The file holding the path was already gone, so the substitution expanded to nothing.
+        ("ansible-playbook $(cat /tmp/asa_path.txt)", "ansible-playbook"),
+    ],
+)
+def test_command_substitution_matches_any_number_of_received_words(
+    written: str, received: str
+) -> None:
+    observed = normalize_tool_events([CommandRecord(received, "", 0)])
+    records = [CommandRecord(f"echo started; ANSIBLE_LOCAL_TEMP=/tmp {written}", "", 0)]
+
+    assert unobserved_tool_commands(records, observed) == []
+
+
+def test_command_substitution_does_not_claim_another_tools_event() -> None:
+    observed = normalize_tool_events([CommandRecord("ansible-doc -j -l -t module", "", 0)])
+    records = [CommandRecord("echo started; ansible-playbook $(cat /tmp/p.txt)", "", 0)]
+
+    assert unobserved_tool_commands(records, observed) == [records[0].command]
+
+
+def test_command_substitution_does_not_excuse_a_missing_literal_argument() -> None:
+    observed = normalize_tool_events([CommandRecord("ansible-playbook /tmp/a.yml", "", 0)])
+    records = [CommandRecord("echo started; ansible-playbook $(cat /tmp/p.txt) extra.yml", "", 0)]
+
+    assert unobserved_tool_commands(records, observed) == [records[0].command]
 
 
 def test_expanded_argument_matches_the_command_double_argv() -> None:
@@ -1881,6 +2045,91 @@ def test_isolated_environment_keeps_claude_provider_credentials_for_the_parent(
     assert "SCCFM_API_TOKEN" not in environment
     # zsh re-reads .zshenv for every subprocess, so the disposable home overrides it.
     assert str(binary_directory) in (tmp_path / "home" / ".zshenv").read_text(encoding="utf-8")
+
+
+def _frozen_aws_credentials(token: str | None = "not-a-real-token") -> mock.Mock:
+    session = mock.Mock(region_name="us-east-2")
+    session.get_credentials.return_value.get_frozen_credentials.return_value = mock.Mock(
+        access_key="not-a-real-key", secret_key="not-a-real-secret", token=token
+    )
+    return session
+
+
+def test_claude_bedrock_profile_is_resolved_by_the_parent_process(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The disposable HOME hides ~/.aws, so a profile-based login (credential_process,
+    # SSO, assume-role) would leave Claude without credentials and hang its session.
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_REGION"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_PROFILE", "harness-dev")
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    binary_directory = install_stubs(tmp_path, DISPATCHER)
+
+    with mock.patch("boto3.Session", return_value=_frozen_aws_credentials()) as session:
+        environment = isolated_environment(tmp_path, binary_directory, Scenario(), "claude")
+
+    session.assert_called_once_with(profile_name="harness-dev")
+    assert "AWS_PROFILE" not in environment
+    assert environment["AWS_ACCESS_KEY_ID"] == "not-a-real-key"
+    assert environment["AWS_SECRET_ACCESS_KEY"] == "not-a-real-secret"
+    assert environment["AWS_SESSION_TOKEN"] == "not-a-real-token"
+    assert environment["AWS_REGION"] == "us-east-2"
+    assert environment[credentials.CREDENTIAL_NAMES_VARIABLE].split() == [
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    ]
+
+
+def test_resolved_claude_bedrock_credentials_are_redacted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_PROFILE", "harness-dev")
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    session = _frozen_aws_credentials(token="resolved-session-token")
+    frozen = session.get_credentials.return_value.get_frozen_credentials.return_value
+    frozen.secret_key = "resolved-secret-value"
+
+    with mock.patch("boto3.Session", return_value=session):
+        isolated_environment(tmp_path, install_stubs(tmp_path, DISPATCHER), Scenario(), "claude")
+
+    # The resolved values exist only in Claude's environment, never in os.environ,
+    # so redaction has to know about them explicitly.
+    redacted = credentials.redact("leak resolved-secret-value and resolved-session-token")
+    assert "resolved-secret-value" not in redacted
+    assert "resolved-session-token" not in redacted
+
+
+def test_claude_bedrock_profile_resolution_failure_is_a_setup_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
+    monkeypatch.setenv("AWS_PROFILE", "harness-dev")
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    session = mock.Mock()
+    session.get_credentials.return_value = None
+
+    with (
+        mock.patch("boto3.Session", return_value=session),
+        pytest.raises(ValueError, match="AWS profile 'harness-dev'"),
+    ):
+        isolated_environment(tmp_path, install_stubs(tmp_path, DISPATCHER), Scenario(), "claude")
+
+
+def test_claude_static_aws_keys_are_not_re_resolved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "not-a-real-key")
+    monkeypatch.setenv("AWS_PROFILE", "harness-dev")
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+
+    with mock.patch("boto3.Session") as session:
+        isolated_environment(tmp_path, install_stubs(tmp_path, DISPATCHER), Scenario(), "claude")
+
+    session.assert_not_called()
 
 
 def test_isolated_environment_strips_bedrock_credentials_from_tools(

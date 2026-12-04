@@ -18,7 +18,7 @@ except ImportError as exc:
 if TYPE_CHECKING:
     from ansible.module_utils.basic import AnsibleModule
 
-ALLOWED_REGIONS = ("int", "us", "eu", "apj", "au", "uae", "in", "ci")
+ALLOWED_REGIONS = ("int", "us", "eu", "apj", "au", "uae", "in", "ci", "scale")
 REGION_ALIASES = {"aus": "au"}
 ALLOWED_REGIONS_TEXT = ", ".join(ALLOWED_REGIONS)
 
