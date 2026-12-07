@@ -10,6 +10,7 @@ action_groups:
     - change_asa_boot_image
     - change_asa_local_password
     - clear_asa_shun
+    - configure_ftd_ravpn
     - create_access_rule
     - create_network_group
     - delete_access_rule

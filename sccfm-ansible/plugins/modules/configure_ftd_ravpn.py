@@ -1,0 +1,323 @@
+# Copyright 2026 Cisco Systems, Inc. and its affiliates
+#
+# SPDX-License-Identifier: Apache-2.0
+
+from __future__ import annotations
+
+DOCUMENTATION = r"""
+---
+module: configure_ftd_ravpn
+short_description: Configure a Remote Access VPN (RA VPN) policy and connection profile on a cdFMC-managed FTD
+description:
+  - Creates (idempotently) an RA VPN policy container and a connection
+    profile on a cdFMC-managed FTD's FMC domain, via CDO's generic cdFMC
+    REST proxy - there is no dedicated SCC Firewall Manager SDK binding
+    for these FMC objects, so this module calls the proxy's native FMC
+    paths directly (same proxy C(cisco.sccfm.execute_ftd_cli) uses for
+    CLI commands).
+  - SSL only - IKEv2/IPsec are deliberately left unconfigured, matching
+    the "SSL is all we'll be using" guidance in the manual RAVPN
+    onboarding runbook for FTD.
+  - If C(cert_name) does not already exist as a certificate enrollment
+    object, a new self-signed one is created automatically.
+  - If C(group_policy_name) is omitted, FMC's built-in C(DfltGrpPolicy) is
+    referenced - this module does not create custom group policies.
+  - B(Provisional) - the exact request bodies for the write operations
+    (creating the policy container, the connection profile, and the
+    self-signed certificate) were derived from FMC's own REST API
+    documentation examples, not yet confirmed against a live device. Only
+    the read-only lookups (group policy, security zone, existing RA VPN
+    policies) have been confirmed live against a real tenant as of
+    2026-12-07. Expect to need follow-up fixes once this is run for real.
+  - B(Not yet handled) - assigning the created RA VPN policy to a target
+    device, and deploying it. This module only creates the policy objects
+    themselves; a separate step (not yet built) is needed before the
+    config is actually live on a device.
+options:
+  name:
+    description: Name of the RA VPN policy container.
+    required: true
+    type: str
+  connection_profile_name:
+    description: Name of the connection profile to create under the policy.
+    required: true
+    type: str
+  outside_security_zone:
+    description:
+      - Name of the existing FMC security zone the RA VPN policy should
+        terminate on (e.g. the outside-facing zone).
+    required: true
+    type: str
+  cert_name:
+    description:
+      - Name of the certificate-enrollment object to use as the RA VPN's
+        SSL server identity certificate.
+      - Created automatically as a self-signed certificate if an
+        enrollment object with this name doesn't already exist.
+    required: true
+    type: str
+  group_policy_name:
+    description:
+      - Name of an existing FMC group policy object to reference.
+      - Not created by this module - must already exist. FMC's built-in
+        default is used if omitted.
+    required: false
+    type: str
+    default: DfltGrpPolicy
+  anyconnect_image_name:
+    description:
+      - Name of an existing AnyConnect/Secure Client package object to
+        attach to the RA VPN policy.
+      - If omitted, the first available package object on the FMC domain
+        is used. Fails if none exist.
+    required: false
+    type: str
+  authentication_method:
+    description:
+      - FMC C(authenticationMethod) value for the connection profile.
+      - See module notes - expressing C(LOCAL) authentication specifically
+        is not yet confirmed; this default has only been seen in FMC's
+        documentation examples, not exercised live.
+    required: false
+    type: str
+    default: AAA_ONLY
+  group_alias:
+    description:
+      - Group alias name presented to connecting clients for this
+        connection profile.
+    required: false
+    type: str
+  enable_dtls:
+    description: Whether to enable DTLS on the outside interface binding.
+    required: false
+    type: bool
+    default: true
+  profile:
+    description: Named SCCFM profile configured by C(sccfm-cli configure).
+    required: false
+    type: str
+    default: default
+  config_path:
+    description: Optional path to the canonical SCCFM profile configuration file.
+    required: false
+    type: path
+author:
+  - Cisco SCCFM Team (@CiscoDevNet)
+"""
+
+EXAMPLES = r"""
+# Example 1: Minimal RAVPN setup using the default group policy
+- name: Configure RA VPN on the lab FTD
+  cisco.sccfm.configure_ftd_ravpn:
+    name: "RAVPN-Policy"
+    connection_profile_name: "RAVPN-ConnectionProfile"
+    outside_security_zone: "Outside-Zone"
+    cert_name: "RAVPN-SelfSigned-Cert"
+    profile: default
+
+# Example 2: Pin a specific AnyConnect package and group alias
+- name: Configure RA VPN with an explicit package
+  cisco.sccfm.configure_ftd_ravpn:
+    name: "RAVPN-Policy"
+    connection_profile_name: "RAVPN-ConnectionProfile"
+    outside_security_zone: "Outside-Zone"
+    cert_name: "RAVPN-SelfSigned-Cert"
+    anyconnect_image_name: "AnyConnect-Linux64-5.1.16.194"
+    group_alias: "Employee-Tunnel"
+
+# Example 3: Using module_defaults (recommended)
+- name: Configure RA VPN
+  hosts: localhost
+  gather_facts: false
+  module_defaults:
+    group/cisco.sccfm.all:
+      profile: default
+  tasks:
+    - name: Configure RA VPN on the lab FTD
+      cisco.sccfm.configure_ftd_ravpn:
+        name: "RAVPN-Policy"
+        connection_profile_name: "RAVPN-ConnectionProfile"
+        outside_security_zone: "Outside-Zone"
+        cert_name: "RAVPN-SelfSigned-Cert"
+"""
+
+RETURN = r"""
+domain_uid:
+  description: The cdFMC domain UUID the policy was created in.
+  returned: success
+  type: str
+ra_vpn_policy:
+  description: The RA VPN policy container object (created or pre-existing).
+  returned: success
+  type: dict
+connection_profile:
+  description: The connection profile object (created or pre-existing).
+  returned: success
+  type: dict
+"""
+
+
+from typing import Any
+
+from ansible.module_utils.basic import AnsibleModule
+
+from ..module_utils.dependencies import record_import_error
+
+try:
+    from scc_firewall_manager_sdk import ApiException
+
+    from cisco_sccfm_core import SccApiError
+    from cisco_sccfm_core.services.inventory.ftd_ravpn_service import (
+        DEFAULT_GROUP_POLICY_NAME,
+        FtdRaVpnNotFoundError,
+        FtdRaVpnService,
+    )
+except ImportError as exc:
+    record_import_error(exc)
+    ApiException = RuntimeError
+    FtdRaVpnNotFoundError = LookupError
+    DEFAULT_GROUP_POLICY_NAME = "DfltGrpPolicy"
+
+
+from ..module_utils.config import Config, base_argument_spec, create_config
+
+
+def build_argument_spec() -> dict[str, dict[str, Any]]:
+    return {
+        "name": {"type": "str", "required": True},
+        "connection_profile_name": {"type": "str", "required": True},
+        "outside_security_zone": {"type": "str", "required": True},
+        "cert_name": {"type": "str", "required": True},
+        "group_policy_name": {
+            "type": "str",
+            "required": False,
+            "default": DEFAULT_GROUP_POLICY_NAME,
+        },
+        "anyconnect_image_name": {"type": "str", "required": False},
+        "authentication_method": {"type": "str", "required": False, "default": "AAA_ONLY"},
+        "group_alias": {"type": "str", "required": False},
+        "enable_dtls": {"type": "bool", "required": False, "default": True},
+        **base_argument_spec(),
+    }
+
+
+def run_module() -> None:
+    module = AnsibleModule(argument_spec=build_argument_spec(), supports_check_mode=True)
+    config: Config = create_config(module)
+
+    policy_name: str = module.params["name"]
+    connection_profile_name: str = module.params["connection_profile_name"]
+    outside_security_zone: str = module.params["outside_security_zone"]
+    cert_name: str = module.params["cert_name"]
+    group_policy_name: str = module.params["group_policy_name"]
+    anyconnect_image_name: str | None = module.params.get("anyconnect_image_name")
+    authentication_method: str = module.params["authentication_method"]
+    group_alias: str | None = module.params.get("group_alias")
+    enable_dtls: bool = module.params["enable_dtls"]
+
+    stage = "resolving cdFMC domain"
+    try:
+        service = FtdRaVpnService(config=config)
+        domain_uid = service.get_cdfmc_domain_uid()
+
+        stage = "looking up the RA VPN policy container"
+        policy = service.find_ra_vpn_policy(domain_uid, policy_name)
+        changed = False
+
+        if policy is None:
+            stage = "resolving referenced FMC objects (group policy, security zone, certificate)"
+            group_policy_ref = service.find_group_policy(domain_uid, group_policy_name)
+            security_zone_ref = service.find_security_zone(domain_uid, outside_security_zone)
+            cert_ref = service.find_cert_enrollment(domain_uid, cert_name)
+            anyconnect_image_ref = None
+            if anyconnect_image_name:
+                anyconnect_image_ref = service.find_anyconnect_image(
+                    domain_uid, anyconnect_image_name
+                )
+
+            if module.check_mode:
+                module.exit_json(
+                    changed=True,
+                    msg=(
+                        f"Would create RA VPN policy '{policy_name}' and connection "
+                        f"profile '{connection_profile_name}'."
+                    ),
+                    domain_uid=domain_uid,
+                    ra_vpn_policy={},
+                    connection_profile={},
+                )
+
+            if cert_ref is None:
+                stage = "creating self-signed certificate enrollment"
+                cert_ref = service.create_self_signed_cert_enrollment(domain_uid, cert_name)
+
+            stage = "creating the RA VPN policy container"
+            policy = service.create_ra_vpn_policy(
+                domain_uid,
+                name=policy_name,
+                outside_security_zone=security_zone_ref,
+                ssl_cert=cert_ref,
+                group_policies=[group_policy_ref],
+                anyconnect_images=[anyconnect_image_ref] if anyconnect_image_ref else None,
+                enable_dtls=enable_dtls,
+            )
+            changed = True
+        else:
+            stage = "resolving the group policy reference"
+            group_policy_ref = service.find_group_policy(domain_uid, group_policy_name)
+
+        stage = "looking up the connection profile"
+        profile = service.find_connection_profile(
+            domain_uid, policy["id"], connection_profile_name
+        )
+
+        if profile is None:
+            if module.check_mode:
+                module.exit_json(
+                    changed=True,
+                    msg=f"Would create connection profile '{connection_profile_name}'.",
+                    domain_uid=domain_uid,
+                    ra_vpn_policy=policy,
+                    connection_profile={},
+                )
+            stage = "creating the connection profile"
+            profile = service.create_connection_profile(
+                domain_uid,
+                policy["id"],
+                name=connection_profile_name,
+                group_policy=group_policy_ref,
+                authentication_method=authentication_method,
+                group_alias=group_alias,
+            )
+            changed = True
+
+        module.exit_json(
+            changed=changed,
+            msg=(
+                f"RA VPN policy '{policy_name}' and connection profile "
+                f"'{connection_profile_name}' are configured."
+            ),
+            domain_uid=domain_uid,
+            ra_vpn_policy=policy,
+            connection_profile=profile,
+        )
+
+    except FtdRaVpnNotFoundError as e:
+        module.fail_json(msg=f"[while {stage}] {e}")
+    except ApiException as e:
+        error = SccApiError.from_exception(e)
+        error_dict = error.to_dict()
+        error_dict["msg"] = f"[while {stage}] {error_dict.get('msg', '')}"
+        module.fail_json(**error_dict)
+    except (ValueError, RuntimeError) as e:
+        module.fail_json(msg=f"[while {stage}] {e}")
+    except Exception as e:
+        module.fail_json(msg=f"[while {stage}] Unexpected error: {e}")
+
+
+def main() -> None:
+    run_module()
+
+
+if __name__ == "__main__":
+    main()
