@@ -211,16 +211,86 @@ class FtdRaVpnService:
     def create_self_signed_cert_enrollment(self, domain_uid: str, name: str) -> dict[str, Any]:
         """Create a self-signed certificate-enrollment object named *name*.
 
-        PROVISIONAL (see module docstring) - the enrollmentType value and
-        overall body shape come from aegis's FmcCertConstants
-        (enrollmentType/subType split; base64Certificate/passPhrase are
-        only needed for the PKCS12 path), confirmed reachable for a
-        different feature (UniversalZTNA), not yet exercised for RAVPN.
+        enrollmentType="SELF_SIGNED_CERTFICATE" - CONFIRMED live 2026-12-08
+        via a GET against a real tenant's object/certenrollments (through
+        the CDO API Explorer): the full real enum returned by FMC is EST,
+        MANUAL, PKCS12, SCEP, SELF_SIGNED_CERTFICATE, ACME - note the typo
+        is FMC's own, not a mistake here: it's missing the "I" in
+        "CERTIFICATE" (CERTFICATE, not CERTIFICATE). Do NOT "fix" this
+        spelling - the misspelled form IS the correct value FMC's API
+        actually expects. Two earlier guesses were wrong: the
+        correctly-spelled "SELF_SIGNED_CERTIFICATE" (got a clean HTTP 422
+        naming that exact value as invalid for this field), and "SELF"
+        (an aegis-ASA-convention-based guess made before this live
+        confirmation, never itself tested).
+
+        Body fields beyond name/type/enrollmentType are PROVISIONAL again -
+        the only real POST example available in the API Explorer at the time
+        of writing was for enrollmentType=PKCS12, not self-signed, so there
+        was no self-signed-specific example to copy directly. Added the
+        fields from that PKCS12 example that read as general CertEnrollment
+        settings rather than PKCS12-credential-specific (everything except
+        "pkcs12Content" itself, which is clearly tied to uploading an
+        existing cert bundle and has no self-signed equivalent):
+        "overridable"/"skipCaFlagCheck"/"validationUsage" copied as-is from
+        that example's values, "revocation" deliberately NOT copied as-is -
+        set to ignoreRevocation=true instead of configuring CRL/OCSP
+        checking, since a self-signed cert has no issuing CA to check
+        revocation against (the PKCS12 example's CRL/OCSP block only makes
+        sense when there's a real CA chain behind the cert).
+
+        revocation.evaluationPriority="NONE" - CONFIRMED live 2026-12-08 via
+        a manual POST through the CDO API Explorer (same body, minus this
+        fix): evaluationPriority="CRL" (copied from the PKCS12 example)
+        produced a clean HTTP 400 "Evaluation priority should be NONE
+        because the certificate revocation list and the online certificate
+        status protocol are not enabled." - i.e. evaluationPriority must
+        agree with whatever revocation checking is actually turned on
+        (none, here), not just be any enum value. Fixed to "NONE" to match.
+
+        certificateParameters.commonName - CONFIRMED REQUIRED live
+        2026-12-08: without it, POST failed with "Enter a common name for
+        object: <name> because common names are mandatory for
+        SelfSignedCertficate enrollment type objects." The field PATH
+        itself ("certificateParameters.commonName", not some other nesting)
+        was a guess with no schema/example to confirm it against - grounded
+        in FMC's own UI wizard calling this step "Certificate Parameters" -
+        and that guess was confirmed correct on the first try: a manual POST
+        through the CDO API Explorer with this exact body (commonName set
+        to the same value as the enrollment's own name) succeeded. Using
+        the enrollment *name* as the default commonName here too, matching
+        that confirmed-working manual test - a caller wanting a different
+        CN (e.g. the FTD's real hostname/FQDN) can't do so yet, since this
+        method has no separate parameter for it; revisit if that's ever
+        actually needed for a real device rather than this lab's basic
+        single-cert-per-device setup.
+
+        This body (enrollmentType + certificateParameters.commonName +
+        overridable + skipCaFlagCheck + validationUsage + revocation) is now
+        CONFIRMED to successfully create a real self-signed CertEnrollment
+        object end-to-end via manual POST - not yet re-run through the
+        actual Ansible role/Jenkins pipeline, but the only previously-open
+        question (whether a self-signed-specific sub-object is needed at
+        all, and if so what it's called) is resolved.
         """
         body = {
             "name": name,
             "type": "CertEnrollment",
-            "enrollmentType": "SELF_SIGNED_CERTIFICATE",
+            "enrollmentType": "SELF_SIGNED_CERTFICATE",
+            "certificateParameters": {
+                "commonName": name,
+            },
+            "overridable": True,
+            "skipCaFlagCheck": False,
+            "validationUsage": {
+                "ipsecClient": True,
+                "sslClient": True,
+                "sslServer": True,
+            },
+            "revocation": {
+                "ignoreRevocation": True,
+                "evaluationPriority": "NONE",
+            },
         }
         created = self._post(domain_uid, _CERT_ENROLLMENTS_PATH, body)
         return _object_ref(created)
