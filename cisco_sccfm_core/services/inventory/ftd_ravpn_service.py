@@ -359,11 +359,43 @@ class FtdRaVpnService:
         """Create a connection profile under an existing RA VPN policy
         container.
 
-        PROVISIONAL (see module docstring) - field names taken from FMC's
-        documented GET example for .../connectionprofiles (a real response
-        shape, not a confirmed POST body), never exercised with a live
-        POST. How to express "LOCAL" authentication specifically is NOT
-        yet confirmed - see module docstring.
+        CONFIRMED LIVE 2026-12-09 end-to-end through the real
+        ftd_ravpn_configure Ansible role (Jenkins build #55 against
+        ftd-ravpn-basic.json): the first live run got past cert enrollment
+        and RA VPN policy container creation (both now confirmed working)
+        and failed here with "cdFMC API error (HTTP 400) ... Primary
+        Authentication Server cannot be null" - authenticationMethod=
+        AAA_ONLY always requires SOME authentication source to be
+        specified, there is no way to just omit it.
+
+        How to express "LOCAL" authentication (the manual RAVPN runbook's
+        instruction for FTD, same open question flagged in the module
+        docstring) is now RESOLVED: it is NOT a primaryAuthenticationServer
+        object reference at all (an object/realms GET on this tenant found
+        no LOCAL-type realm - only the built-in "Discovered Identities"/
+        "Special Identities" system realms, which are for passive identity,
+        not VPN auth). The real answer was found by inspecting
+        "DefaultWEBVPNGroup" - the connection profile FMC auto-creates on
+        every new RA VPN policy container - via a live GET: it has
+        authenticationMethod="AAA_ONLY", useLocalAsPrimaryAuthServer=false,
+        and NO primaryAuthenticationServer field at all. Local auth is a
+        boolean FLAG (useLocalAsPrimaryAuthServer), not an object
+        reference - confirmed by a manual POST through the CDO API
+        Explorer with useLocalAsPrimaryAuthServer=true and no
+        primaryAuthenticationServer, which succeeded ("it works").
+
+        So: when primary_authentication_server is omitted (the common case
+        for this lab, matching the runbook's "LOCAL" instruction),
+        useLocalAsPrimaryAuthServer=true is sent instead - no server object
+        needed. When a caller DOES pass primary_authentication_server (e.g.
+        an external RADIUS/LDAP IdentityRealm reference - confirmed as a
+        valid field shape via FMC's own documented example, type
+        "IdentityRealm" - note that same doc example's "groupPolicy.type"
+        was "ASA_Group_Policy", which does NOT match the live FTD-side
+        "GroupPolicy" type seen on this tenant's real objects, so that doc
+        example is likely a stale/generic/cross-platform snapshot - trust
+        live tenant data over it wherever they disagree), the flag is set
+        to false and the explicit reference is sent instead.
         """
         path = f"{_RAVPN_POLICIES_PATH}/{container_id}/connectionprofiles"
         body: dict[str, Any] = {
@@ -371,6 +403,7 @@ class FtdRaVpnService:
             "type": "RaVpnConnectionProfile",
             "authenticationMethod": authentication_method,
             "groupPolicy": group_policy,
+            "useLocalAsPrimaryAuthServer": primary_authentication_server is None,
         }
         if primary_authentication_server:
             body["primaryAuthenticationServer"] = primary_authentication_server
