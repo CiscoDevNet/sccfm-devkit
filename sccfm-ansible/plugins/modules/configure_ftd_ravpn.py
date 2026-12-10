@@ -22,20 +22,30 @@ description:
     object, a new self-signed one is created automatically.
   - If C(group_policy_name) is omitted, FMC's built-in C(DfltGrpPolicy) is
     referenced - this module does not create custom group policies.
+  - Also assigns the RA VPN policy container to C(device_name) via FMC's
+    generic policy-assignment contract, idempotently (safe to re-run; a
+    device already assigned is left alone). Does NOT deploy the change -
+    call C(cisco.sccfm.deploy_cdfmc_ftd) afterward (same module
+    C(ftd_onboard)/C(ftd_s2s_vpn) already use) to actually push it to the
+    device.
   - B(Provisional) - the exact request bodies for the write operations
-    (creating the policy container, the connection profile, and the
-    self-signed certificate) were derived from FMC's own REST API
-    documentation examples, not yet confirmed against a live device. Only
-    the read-only lookups (group policy, security zone, existing RA VPN
-    policies) have been confirmed live against a real tenant as of
-    2026-12-07. Expect to need follow-up fixes once this is run for real.
-  - B(Not yet handled) - assigning the created RA VPN policy to a target
-    device, and deploying it. This module only creates the policy objects
-    themselves; a separate step (not yet built) is needed before the
-    config is actually live on a device.
+    (creating the policy container, the connection profile, the
+    self-signed certificate, and the device assignment) were derived from
+    FMC's own REST API documentation/sibling-feature conventions. As of
+    2026-12-10, cert enrollment and policy-container creation are
+    CONFIRMED live end-to-end through this module (Jenkins build #55), and
+    the connection profile's local-auth body is confirmed via a manual API
+    call (see cisco_sccfm_core.services.inventory.ftd_ravpn_service
+    docstrings for the full history) - but the device-assignment call
+    added 2026-12-10 is NOT yet exercised against a live tenant. Expect to
+    need a follow-up fix there specifically.
 options:
   name:
     description: Name of the RA VPN policy container.
+    required: true
+    type: str
+  device_name:
+    description: Name of the already-onboarded cdFMC-managed FTD to assign this RA VPN policy to.
     required: true
     type: str
   connection_profile_name:
@@ -113,6 +123,7 @@ EXAMPLES = r"""
     connection_profile_name: "RAVPN-ConnectionProfile"
     outside_security_zone: "Outside-Zone"
     cert_name: "RAVPN-SelfSigned-Cert"
+    device_name: "ftd-ravpn"
     profile: default
 
 # Example 2: Pin a specific AnyConnect package and group alias
@@ -154,6 +165,10 @@ connection_profile:
   description: The connection profile object (created or pre-existing).
   returned: success
   type: dict
+policy_assignment:
+  description: The PolicyAssignment object linking the RA VPN policy to device_name (created or pre-existing).
+  returned: success
+  type: dict
 """
 
 
@@ -188,6 +203,7 @@ def build_argument_spec() -> dict[str, dict[str, Any]]:
         "connection_profile_name": {"type": "str", "required": True},
         "outside_security_zone": {"type": "str", "required": True},
         "cert_name": {"type": "str", "required": True},
+        "device_name": {"type": "str", "required": True},
         "group_policy_name": {
             "type": "str",
             "required": False,
@@ -209,6 +225,7 @@ def run_module() -> None:
     connection_profile_name: str = module.params["connection_profile_name"]
     outside_security_zone: str = module.params["outside_security_zone"]
     cert_name: str = module.params["cert_name"]
+    device_name: str = module.params["device_name"]
     group_policy_name: str = module.params["group_policy_name"]
     anyconnect_image_name: str | None = module.params.get("anyconnect_image_name")
     authentication_method: str = module.params["authentication_method"]
@@ -245,6 +262,7 @@ def run_module() -> None:
                     domain_uid=domain_uid,
                     ra_vpn_policy={},
                     connection_profile={},
+                    policy_assignment={},
                 )
 
             if cert_ref is None:
@@ -279,6 +297,7 @@ def run_module() -> None:
                     domain_uid=domain_uid,
                     ra_vpn_policy=policy,
                     connection_profile={},
+                    policy_assignment={},
                 )
             stage = "creating the connection profile"
             profile = service.create_connection_profile(
@@ -291,15 +310,41 @@ def run_module() -> None:
             )
             changed = True
 
+        stage = "resolving the target device id"
+        device_id = service.get_fmc_device_id(domain_uid, device_name)
+
+        stage = "checking the existing policy assignment"
+        existing_assignment = service.find_policy_assignment(domain_uid, policy["id"])
+        already_assigned = existing_assignment is not None and any(
+            t.get("id") == device_id for t in existing_assignment.get("targets", [])
+        )
+
+        if module.check_mode and not already_assigned:
+            module.exit_json(
+                changed=True,
+                msg=f"Would assign RA VPN policy '{policy_name}' to device '{device_name}'.",
+                domain_uid=domain_uid,
+                ra_vpn_policy=policy,
+                connection_profile=profile,
+                policy_assignment={},
+            )
+
+        stage = "assigning the RA VPN policy to the device"
+        assignment = service.assign_ra_vpn_policy_to_device(domain_uid, policy, device_id)
+        if not already_assigned:
+            changed = True
+
         module.exit_json(
             changed=changed,
             msg=(
-                f"RA VPN policy '{policy_name}' and connection profile "
-                f"'{connection_profile_name}' are configured."
+                f"RA VPN policy '{policy_name}', connection profile "
+                f"'{connection_profile_name}', and device assignment to "
+                f"'{device_name}' are configured."
             ),
             domain_uid=domain_uid,
             ra_vpn_policy=policy,
             connection_profile=profile,
+            policy_assignment=assignment,
         )
 
     except FtdRaVpnNotFoundError as e:

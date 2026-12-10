@@ -69,6 +69,20 @@ _SECURITY_ZONES_PATH = "object/securityzones"
 _CERT_ENROLLMENTS_PATH = "object/certenrollments"
 _ANYCONNECT_PACKAGES_PATH = "object/anyconnectpackages"
 _RAVPN_POLICIES_PATH = "policy/ravpns"
+_DEVICE_RECORDS_PATH = "devices/devicerecords"
+#: Generic FMC policy-to-device assignment collection - PROVISIONAL for RA VPN
+#: specifically (never exercised live for this policy type as of 2026-12-10),
+#: but this exact endpoint is already confirmed live elsewhere in this
+#: collection for FTDPlatformSettings policy assignment
+#: (cdfmc_platform_settings_policy_service.py), and aegis's own FMC client
+#: (CreateFmcPlatformSettingsPolicyAssignmentsAction /
+#: FmcGetPolicyAssignmentsPayload) confirms the SAME generic
+#: assignment/policyassignments endpoint is used across multiple FMC policy
+#: types (ACP, NAT, QoS, health, platform settings) - RA VPN is a reasonable
+#: bet to follow the same contract, not a blind guess, but still needs a
+#: live verification pass the same way every other provisional call in this
+#: service did before being trusted.
+_POLICY_ASSIGNMENTS_PATH = "assignment/policyassignments"
 
 #: Confirmed live (2026-12-07) to exist on a real tenant - FMC's built-in
 #: default group policy, present on every domain. Used as the default
@@ -122,6 +136,29 @@ class FtdRaVpnService:
         if not isinstance(domain_uid, str) or not domain_uid:
             raise ValueError("cdFMC manager has no domain UID.")
         return domain_uid
+
+    def get_fmc_device_id(self, domain_uid: str, device_name: str) -> str:
+        """Resolve a cdFMC domain-scoped devicerecords UUID from
+        *device_name* - same pattern (copy-pasted, matching this
+        collection's existing convention rather than introducing a shared
+        helper) as FtdPhysicalInterfaceService/FtdVirtualTunnelInterfaceService/
+        FtdS2SVpnService/CdfmcPlatformSettingsPolicyService's own
+        get_fmc_device_id. Deliberately NOT device_uid_map (the CDO/SCCFM
+        inventory-level device.uid built in the ftd_onboard Ansible role) -
+        that's a different id namespace entirely, and conflating the two
+        was the actual root cause of the "Internal Error" bug documented at
+        length in ftd_s2s_vpn/tasks/main.yml (builds #22/#29/#34/#35).
+        Raises ValueError if no device with this name exists in the domain.
+        """
+        items = self._list(
+            domain_uid,
+            f"{_DEVICE_RECORDS_PATH}?filter=name:{device_name}&limit=1",
+        )
+        if not items:
+            raise ValueError(
+                f"No cdFMC device record named '{device_name}' found in domain {domain_uid}."
+            )
+        return str(items[0]["id"])
 
     # ------------------------------------------------------------------
     # Lookups - existing reusable objects referenced by {id, name, type}
@@ -412,6 +449,65 @@ class FtdRaVpnService:
         return self._post(domain_uid, path, body)
 
     # ------------------------------------------------------------------
+    # Device assignment - PROVISIONAL for RA VPN (see _POLICY_ASSIGNMENTS_PATH
+    # comment above), never exercised live as of 2026-12-10. Creating the
+    # policy/connection-profile objects above does NOT make RAVPN live on a
+    # device by itself - this assignment step is required too, then a
+    # deploy_cdfmc_ftd call (reuse the existing Ansible module, same as
+    # ftd_onboard/ftd_s2s_vpn's own deploy tasks) to actually push it.
+    # ------------------------------------------------------------------
+
+    def find_policy_assignment(self, domain_uid: str, policy_id: str) -> dict[str, Any] | None:
+        """Return the existing PolicyAssignment object for *policy_id*, or
+        None if this policy has never been assigned to any device yet.
+
+        FMC's assignment/policyassignments collection does not reliably
+        support server-side filtering by policy id (same caveat already
+        documented in cdfmc_platform_settings_policy_service.py for the
+        platform-settings case) - filter client-side instead.
+        """
+        for item in self._list(domain_uid, _POLICY_ASSIGNMENTS_PATH):
+            if item.get("policy", {}).get("id") == policy_id:
+                return item
+        return None
+
+    def assign_ra_vpn_policy_to_device(
+        self, domain_uid: str, policy_ref: dict[str, Any], device_id: str
+    ) -> dict[str, Any]:
+        """Assign an RA VPN policy container to a device via FMC's generic
+        policy-assignment contract - idempotent: creates a new
+        PolicyAssignment if this policy has never been assigned anywhere,
+        appends *device_id* to the existing assignment's targets if the
+        policy is already assigned elsewhere but not to this device, or
+        no-ops (returns the existing assignment as-is) if this device is
+        already a target.
+
+        *policy_ref* must have at least {id, type} - type is expected to be
+        "RAVpn" (the real type value FMC returns on the policy container
+        itself, confirmed live via create_ra_vpn_policy's own response -
+        not a guess, unlike the rest of this method's shape).
+        """
+        existing = self.find_policy_assignment(domain_uid, policy_ref["id"])
+        if existing is None:
+            body = {
+                "type": "PolicyAssignment",
+                "policy": {"id": policy_ref["id"], "type": policy_ref.get("type", "RAVpn")},
+                "targets": [{"id": device_id, "type": "Device"}],
+            }
+            return self._post(domain_uid, _POLICY_ASSIGNMENTS_PATH, body)
+
+        targets = existing.get("targets", [])
+        if any(t.get("id") == device_id for t in targets):
+            return existing
+
+        updated = dict(existing)
+        updated.pop("metadata", None)
+        updated.pop("links", None)
+        updated["targets"] = targets + [{"id": device_id, "type": "Device"}]
+        assignment_id = updated["id"]
+        return self._put(domain_uid, f"{_POLICY_ASSIGNMENTS_PATH}/{assignment_id}", updated)
+
+    # ------------------------------------------------------------------
     # HTTP helpers (raw urllib - no SDK wrapper for these endpoints,
     # same approach as FtdCommandLineService)
     # ------------------------------------------------------------------
@@ -427,6 +523,10 @@ class FtdRaVpnService:
     def _post(self, domain_uid: str, path: str, body: dict[str, Any]) -> dict[str, Any]:
         url = self._build_url(domain_uid, path)
         return self._http_request(url=url, method="POST", data=json.dumps(body).encode())
+
+    def _put(self, domain_uid: str, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        url = self._build_url(domain_uid, path)
+        return self._http_request(url=url, method="PUT", data=json.dumps(body).encode())
 
     def _build_url(self, domain_uid: str, path: str) -> str:
         return f"{self._base_url}{_CDFMC_PROXY_PREFIX}/{domain_uid}/{path}"
