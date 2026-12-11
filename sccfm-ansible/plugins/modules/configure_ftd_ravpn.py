@@ -330,7 +330,7 @@ def run_module() -> None:
             )
 
         stage = "assigning the RA VPN policy to the device"
-        assignment = service.assign_ra_vpn_policy_to_device(domain_uid, policy, device_id)
+        assignment = service.assign_ra_vpn_policy_to_device(domain_uid, policy, device_id, device_name)
         if not already_assigned:
             changed = True
 

@@ -472,7 +472,7 @@ class FtdRaVpnService:
         return None
 
     def assign_ra_vpn_policy_to_device(
-        self, domain_uid: str, policy_ref: dict[str, Any], device_id: str
+        self, domain_uid: str, policy_ref: dict[str, Any], device_id: str, device_name: str
     ) -> dict[str, Any]:
         """Assign an RA VPN policy container to a device via FMC's generic
         policy-assignment contract - idempotent: creates a new
@@ -486,13 +486,31 @@ class FtdRaVpnService:
         "RAVpn" (the real type value FMC returns on the policy container
         itself, confirmed live via create_ra_vpn_policy's own response -
         not a guess, unlike the rest of this method's shape).
+
+        Two iterations needed live before this worked (2026-12-11):
+        1. First attempt sent no top-level "name" on the PolicyAssignment
+           body itself - got HTTP 400 "Node name is empty, too long, or too
+           short: n.a." ("n.a." is FMC's own placeholder for a missing
+           value). Added a top-level "name" (derived from policy_ref) -
+           did NOT fix it, same exact error came back.
+        2. That ruled out the assignment object's own name as the cause -
+           the real problem was the "targets" entry: every other FMC object
+           reference in this service (policy, sslIdCertificate,
+           groupPolicies) is a {id, name, type} triple, but targets only
+           had {id, type} - missing "name" for the device itself. Added
+           device_name here to match. NOT YET RECONFIRMED live after this
+           second fix - if "Node name" still complains, the top-level name
+           may ALSO still be needed (both fixes stacked), not an
+           either/or - don't assume removing the top-level name again
+           is safe without checking.
         """
         existing = self.find_policy_assignment(domain_uid, policy_ref["id"])
         if existing is None:
             body = {
+                "name": f"{policy_ref.get('name', 'RAVPN')}-DeviceAssignment",
                 "type": "PolicyAssignment",
                 "policy": {"id": policy_ref["id"], "type": policy_ref.get("type", "RAVpn")},
-                "targets": [{"id": device_id, "type": "Device"}],
+                "targets": [{"id": device_id, "name": device_name, "type": "Device"}],
             }
             return self._post(domain_uid, _POLICY_ASSIGNMENTS_PATH, body)
 
@@ -503,7 +521,7 @@ class FtdRaVpnService:
         updated = dict(existing)
         updated.pop("metadata", None)
         updated.pop("links", None)
-        updated["targets"] = targets + [{"id": device_id, "type": "Device"}]
+        updated["targets"] = targets + [{"id": device_id, "name": device_name, "type": "Device"}]
         assignment_id = updated["id"]
         return self._put(domain_uid, f"{_POLICY_ASSIGNMENTS_PATH}/{assignment_id}", updated)
 
